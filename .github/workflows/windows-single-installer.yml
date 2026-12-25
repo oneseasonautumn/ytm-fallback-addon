@@ -1,24 +1,16 @@
 
-name: Build YTM Desk Next Installer
-
-on:
-  workflow_dispatch:
-  push:
-    branches: [main]
-
-jobs:
-  build:
-    runs-on: windows-latest
-
-    steps:
+      # Check out the YTM Desk Next application
       - name: Checkout YTM Desk Next
         uses: actions/checkout@v4
+        with:
+          repository: zuucha-gg/ytm-desk-next
+          path: ytm-desk-next
 
       - name: Verify application source
         shell: pwsh
         run: |
-          if (!(Test-Path "package.json")) {
-            throw "package.json missing. Checkout must be the YTM Desk Next application repository."
+          if (!(Test-Path "ytm-desk-next/package.json")) {
+            throw "YTM Desk Next package.json was not found."
           }
 
       - name: Setup Node
@@ -27,7 +19,9 @@ jobs:
           node-version: 22
 
       - name: Install dependencies
+        working-directory: ytm-desk-next
         run: npm install --no-audit --no-fund
 
-      - name: Build application
+      - name: Build frontend
+        working-directory: ytm-desk-next
         run: npm run build
