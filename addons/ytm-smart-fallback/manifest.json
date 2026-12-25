@@ -1,0 +1,8 @@
+{
+  "id": "ytm-smart-fallback",
+  "name": "YouTube Smart Fallback",
+  "version": "1.0.0",
+  "description": "Finds a publicly playable YouTube upload when the original YT Music track fails; prefers lyric videos and remembers successful matches on this device.",
+  "entry": "index.js",
+  "enabled": true
+}
