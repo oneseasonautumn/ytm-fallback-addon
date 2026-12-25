@@ -1,27 +1,186 @@
 
-      # Check out the YTM Desk Next application
+name: Build YTM Desk Next with YouTube Smart Fallback
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build-windows:
+    name: Build Windows Single Installer
+    runs-on: windows-2022
+
+    steps:
+      # 1. Download this repository (the addon and integration patch)
+      - name: Checkout addon repository
+        uses: actions/checkout@v4
+        with:
+          path: addon-patch
+
+      # 2. Download the actual YTM Desk Next application
       - name: Checkout YTM Desk Next
         uses: actions/checkout@v4
         with:
           repository: zuucha-gg/ytm-desk-next
           path: ytm-desk-next
 
-      - name: Verify application source
+      # 3. Verify both repositories
+      - name: Verify source files
         shell: pwsh
         run: |
-          if (!(Test-Path "ytm-desk-next/package.json")) {
-            throw "YTM Desk Next package.json was not found."
+          $app = "ytm-desk-next"
+          $patch = "addon-patch"
+
+          if (!(Test-Path "$app/package.json")) {
+            throw "YTM Desk Next package.json is missing."
           }
 
-      - name: Setup Node
+          if (!(Test-Path "$app/src-tauri/Cargo.toml")) {
+            throw "YTM Desk Next Rust project is missing."
+          }
+
+          $required = @(
+            "src-tauri/src/addons.rs",
+            "src-tauri/src/catalog.rs",
+            "src-tauri/src/lib.rs",
+            "src-tauri/tauri.conf.json",
+            "src/addons/runtime.ts",
+            "src/routes/+page.svelte",
+            "src/routes/SettingsDialog.svelte",
+            "src/routes/AddonsSettings.svelte",
+            "addons/ytm-smart-fallback/manifest.json",
+            "addons/ytm-smart-fallback/index.js"
+          )
+
+          foreach ($file in $required) {
+            if (!(Test-Path "$patch/$file")) {
+              throw "Integration patch file missing: $file"
+            }
+          }
+
+          Write-Host "Application and integration patch verified."
+
+      # 4. Apply the integration patch to the application
+      - name: Integrate addon framework
+        shell: pwsh
+        run: |
+          $app = (Resolve-Path "ytm-desk-next").Path
+          $patch = (Resolve-Path "addon-patch").Path
+
+          $files = @(
+            "src-tauri/src/addons.rs",
+            "src-tauri/src/catalog.rs",
+            "src-tauri/src/lib.rs",
+            "src-tauri/tauri.conf.json",
+            "src/addons/runtime.ts",
+            "src/routes/+page.svelte",
+            "src/routes/SettingsDialog.svelte",
+            "src/routes/AddonsSettings.svelte",
+            "addons/ytm-smart-fallback/manifest.json",
+            "addons/ytm-smart-fallback/index.js",
+            "addons/ytm-smart-fallback/README.md"
+          )
+
+          foreach ($file in $files) {
+            $source = Join-Path $patch $file
+            $destination = Join-Path $app $file
+            $parent = Split-Path $destination -Parent
+
+            New-Item -ItemType Directory -Force -Path $parent |
+              Out-Null
+
+            Copy-Item -LiteralPath $source `
+              -Destination $destination -Force
+
+            Write-Host "Integrated: $file"
+          }
+
+      # 5. Install Node.js
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Install dependencies
-        working-directory: ytm-desk-next
-        run: npm install --no-audit --no-fund
+      # 6. Install Rust
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Build frontend
+      # 7. Configure Visual Studio C++ compiler
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # 8. Install NSIS and 7-Zip
+      - name: Install installer tools
+        shell: pwsh
+        run: |
+          choco install nsis 7zip -y --no-progress
+
+          $nsis = "${env:ProgramFiles(x86)}\NSIS"
+          $sevenZip = "${env:ProgramFiles}\7-Zip"
+
+          if (Test-Path $nsis) {
+            $nsis | Out-File $env:GITHUB_PATH -Append
+          }
+
+          if (Test-Path $sevenZip) {
+            $sevenZip | Out-File $env:GITHUB_PATH -Append
+          }
+
+      # 9. Install application dependencies
+      - name: Install frontend dependencies
         working-directory: ytm-desk-next
-        run: npm run build
+        run: npm ci --no-audit --no-fund
+
+      # 10. Check Svelte and TypeScript
+      - name: Check frontend
+        working-directory: ytm-desk-next
+        run: npm run check
+
+      # 11. Build the complete Windows installer
+      - name: Build single installer
+        working-directory: ytm-desk-next
+        shell: pwsh
+        run: |
+          npm run build:installer
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows installer build failed."
+          }
+
+      # 12. Verify installer exists
+      - name: Verify installer
+        shell: pwsh
+        run: |
+          $installers = Get-ChildItem `
+            "ytm-desk-next/preview" `
+            -Filter "*-Setup-*.exe" `
+            -File
+
+          if (!$installers) {
+            throw "No Windows setup executable was generated."
+          }
+
+          foreach ($installer in $installers) {
+            Write-Host "Installer: $($installer.FullName)"
+            Write-Host "Size: $([math]::Round($installer.Length / 1MB, 2)) MB"
+          }
+
+      # 13. Upload the final setup executable
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: YTM-Desk-Next-Smart-Fallback-Windows-Setup
+          path: ytm-desk-next/preview/*-Setup-*.exe
+          if-no-files-found: error
+          retention-days: 14
