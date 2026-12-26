@@ -8,9 +8,7 @@ function score(video, song) {
   const artist = norm(song.detail);
   const tw = words(title);
   const originalWords = [...words(song.title)];
-  const overlap = originalWords.length
-    ? originalWords.filter(word => tw.has(word)).length / originalWords.length
-    : 0;
+  const overlap = originalWords.length ? originalWords.filter(word => tw.has(word)).length / originalWords.length : 0;
   if (overlap < 0.45) return -1000;
   let value = overlap * 60;
   if (artist && title.includes(artist)) value += 25;
@@ -18,6 +16,31 @@ function score(video, song) {
   if (COVER.test(video.title)) value -= 180;
   if (video.detail && artist && norm(video.detail).includes(artist)) value += 12;
   return value;
+}
+
+// Replace only the active queue entry, keeping all other album/playlist tracks.
+function buildQueuePlayback(state, originalSong, replacementId) {
+  const queued = state?.queueSongs;
+  const index = state?.index;
+  if (!Array.isArray(queued) || !Number.isInteger(index) || index < 0 || index >= queued.length) return null;
+
+  // Do not filter missing entries: doing so would shift playlist indices.
+  if (!queued.every(item => item && typeof item.id === 'string' &&
+      typeof item.title === 'string' && item.id.length === 11)) return null;
+
+  const active = queued[index];
+  if (active.id !== originalSong.id) return null;
+
+  const albumCover = originalSong.cover || active.cover || state?.currentSong?.cover || '';
+  const songs = queued.map(item => ({ ...item }));
+  songs[index] = {
+    ...active,
+    id: replacementId,
+    title: originalSong.title || active.title,
+    detail: originalSong.detail || active.detail || '',
+    cover: albumCover
+  };
+  return { songs, index, shuffle: Boolean(state?.shuffle) };
 }
 
 export async function activate(api) {
@@ -29,16 +52,25 @@ export async function activate(api) {
     catch { return null; }
   };
 
-  async function tryPlay(song, video) {
+  async function tryPlay(song, video, state) {
     const id = video.id;
     triedVideoIds.add(id);
-    // Set this before invoking playback so a later asynchronous playback-state
-    // error for this candidate cannot recursively start a second fallback.
     api.storage.set(`fallback-source:${id}`, song.id);
     try {
-      const result = await api.invoke('play_online_song', {
-        song: { id, title: song.title, detail: song.detail || '', cover: song.cover || '' }
-      });
+      const queue = buildQueuePlayback(state, song, id);
+      let result;
+      if (queue) {
+        result = await api.invoke('queue_collection', {
+          songs: queue.songs,
+          mode: 'play',
+          index: queue.index,
+          shuffle: queue.shuffle
+        });
+      } else {
+        result = await api.invoke('play_online_song', {
+          song: { id, title: song.title, detail: song.detail || '', cover: song.cover || '' }
+        });
+      }
       if (result?.error) throw new Error(String(result.error));
       return true;
     } catch (error) {
@@ -47,16 +79,16 @@ export async function activate(api) {
     }
   }
 
-  async function fallback(song) {
+  async function fallback(song, state) {
     if (busy || !song?.id || handled.has(song.id) || saved(`fallback-source:${song.id}`)) return;
     busy = true;
     handled.add(song.id);
     try {
       const key = `binding:${song.id}`;
       const binding = saved(key);
-      if (binding?.videoId && !triedVideoIds.has(binding.videoId)) {
+      if (binding?.videoId && binding.videoId !== song.id && !triedVideoIds.has(binding.videoId)) {
         try {
-          await tryPlay(song, { id: binding.videoId });
+          await tryPlay(song, { id: binding.videoId }, state);
           api.log('Reused saved YouTube alternative for', song.title);
           return;
         } catch (error) {
@@ -68,8 +100,8 @@ export async function activate(api) {
       const query = `${song.title} ${song.detail || ''} lyrics`;
       const results = await api.invoke('search_youtube_videos', { query });
       const candidates = (Array.isArray(results) ? results : [])
-        .filter(video => video && typeof video.id === 'string' &&
-          video.id.length === 11 && typeof video.title === 'string' &&
+        .filter(video => video && typeof video.id === 'string' && video.id.length === 11 &&
+          video.id !== song.id && typeof video.title === 'string' &&
           !COVER.test(video.title) && !triedVideoIds.has(video.id))
         .map(video => ({ video, score: score(video, song) }))
         .filter(item => item.score >= 48)
@@ -82,13 +114,15 @@ export async function activate(api) {
 
       for (const item of candidates.slice(0, 10)) {
         try {
-          await tryPlay(song, item.video);
+          const queueWasPreserved = Boolean(buildQueuePlayback(state, song, item.video.id));
+          await tryPlay(song, item.video, state);
           api.storage.set(key, JSON.stringify({
             videoId: item.video.id,
             title: item.video.title,
             savedAt: Date.now()
           }));
-          api.log('Started public YouTube alternative for', song.title, '->', item.video.title);
+          api.log('Started public YouTube alternative for', song.title, '->', item.video.title,
+            queueWasPreserved ? 'with the original album/playlist queue retained' : 'as a single track (no complete queue snapshot was available)');
           return;
         } catch (error) {
           api.log('Candidate was not playable; trying the next YouTube result:', item.video.title, error);
@@ -109,12 +143,10 @@ export async function activate(api) {
       handled.delete(song.id);
       return;
     }
-    // A fallback candidate is already being tested; do not treat its failure
-    // as a new original-track request. tryPlay handles synchronous rejections.
     if (saved(`fallback-source:${song.id}`)) return;
-    void fallback(song);
+    void fallback(song, state);
   });
 
-  api.log('YouTube Smart Fallback enabled. Premium/member errors trigger a search for public YouTube alternatives; no access controls are bypassed.');
+  api.log('YouTube Smart Fallback enabled. Alternatives retain original album artwork and replace only the active album/playlist queue entry when a complete queue is available. No access controls are bypassed.');
   return () => off();
 }
