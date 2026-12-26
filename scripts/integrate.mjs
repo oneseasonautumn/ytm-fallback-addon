@@ -30,8 +30,27 @@ for (const path of paths) {
   }
 }
 for (const path of paths) {
+  const source = join(root, path);
   const dest = join(target, path);
   mkdirSync(dirname(dest), { recursive: true });
-  copyFileSync(join(root, path), dest);
+  copyFileSync(source, dest);
 }
-console.log('Smart Fallback integrated with YTM Desk Next 1.1.6');
+
+// Fail here, with the exact destination shown, rather than letting Svelte
+// report confusing missing-export/module errors later in the workflow.
+const artwork = readFileSync(join(target, 'src/artwork.ts'), 'utf8');
+const labelsPath = join(target, 'src/addons/labels.ts');
+const labels = existsSync(labelsPath) ? readFileSync(labelsPath, 'utf8') : '';
+const runtime = readFileSync(join(target, 'src/addons/runtime.ts'), 'utf8');
+const page = readFileSync(join(target, 'src/routes/+page.svelte'), 'utf8');
+for (const symbol of ['export function setAlbumArtFallback(', 'export function videoAlbumArt(']) {
+  if (!artwork.includes(symbol)) throw Error(`Integration verification failed: ${join(target, 'src/artwork.ts')} is missing ${symbol}`);
+}
+if (!labels.includes('export function addonText(')) {
+  throw Error(`Integration verification failed: ${labelsPath} is missing export function addonText()`);
+}
+if (!runtime.includes("from '../artwork'") || !page.includes("from '../addons/labels'")) {
+  throw Error('Integration verification failed: expected add-on imports are missing from the patched frontend.');
+}
+console.log('Smart Fallback integrated and verified at ' + target);
+console.log('Verified: src/artwork.ts exports setAlbumArtFallback and videoAlbumArt; src/addons/labels.ts exports addonText.');
