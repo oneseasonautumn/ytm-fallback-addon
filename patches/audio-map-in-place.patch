@@ -1,0 +1,60 @@
+diff --git a/src-tauri/src/catalog.rs b/src-tauri/src/catalog.rs
+--- a/src-tauri/src/catalog.rs
++++ b/src-tauri/src/catalog.rs
+@@
+ pub async fn play_online_song(
+     app: AppHandle,
+     song: Song,
+     playback: tauri::State<'_, crate::playback::Playback>,
+ ) -> Result<crate::playback::Snapshot, String> {
+     play_song(app, song, playback.inner().clone()).await
+ }
+
++/// Replace only the active track's audio source while retaining its original
++/// Song metadata and queue slot. The candidate is downloaded through the
++/// normal public YouTube audio path; restricted/unavailable videos simply fail.
++#[tauri::command]
++pub async fn switch_current_audio_to_video(
++    app: AppHandle,
++    song_id: String,
++    video_id: String,
++    playback: tauri::State<'_, crate::playback::Playback>,
++) -> Result<crate::playback::Snapshot, String> {
++    if !valid_id(&song_id) || !valid_id(&video_id) || song_id == video_id {
++        return Err("Invalid original or alternative YouTube video ID".into());
++    }
++
++    let before = playback.request(crate::playback::Command::Snapshot).await?;
++    let current = before.current_song
++        .filter(|song| song.id == song_id)
++        .ok_or("The original song is no longer the active track")?;
++
++    let app_for_download = app.clone();
++    let candidate_id = video_id.clone();
++    let path = tauri::async_runtime::spawn_blocking(move || {
++        download_for_playback(&app_for_download, &candidate_id, None)
++    })
++    .await
++    .map_err(|error| error.to_string())??;
++
++    // Do not let a slow download replace a song the user has since selected.
++    let latest = playback.request(crate::playback::Command::Snapshot).await?;
++    if latest.current_song.as_ref().is_none_or(|song| song.id != current.id) {
++        return Err("Playback changed while preparing the alternative".into());
++    }
++
++    // SwitchCurrentAudio transfers the original Song object to the new cache
++    // path, preserving title, artist, artwork, queue index, shuffle and position.
++    playback.request(crate::playback::Command::SwitchCurrentAudio(path, latest.position)).await
++}
++
+ fn check_song(song: &Song) -> Result<(), String> {
+     if valid_id(&song.id) && !song.title.trim().is_empty() {
+         Ok(())
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@
+                 catalog::play_online_song,
++                catalog::switch_current_audio_to_video,
+                 catalog::queue_collection,

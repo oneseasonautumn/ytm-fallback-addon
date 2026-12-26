@@ -1,0 +1,21 @@
+diff --git a/.github/workflows/windows-single-installer.yml b/.github/workflows/windows-single-installer.yml
+--- a/.github/workflows/windows-single-installer.yml
++++ b/.github/workflows/windows-single-installer.yml
+@@ -92,6 +92,18 @@
+             Copy-Item -LiteralPath $source -Destination $destination -Force
+             Write-Host "Integrated: $file"
+           }
+
++      - name: Apply in-place audio mapping fix
++        shell: pwsh
++        run: |
++          $app = (Resolve-Path "ytm-desk-next").Path
++          $patch = Join-Path (Resolve-Path "addon-patch").Path "patches/audio-map-in-place.patch"
++          git -C $app apply --check $patch
++          if ($LASTEXITCODE -ne 0) { throw "Audio mapping patch does not match the checked-out source." }
++          git -C $app apply $patch
++          if ($LASTEXITCODE -ne 0) { throw "Could not apply the in-place audio mapping patch." }
++          Write-Host "In-place audio mapping fix applied."
++
+       # Apply the Rust integration fixes automatically as part of every build.
+       - name: Repair Rust integration source
