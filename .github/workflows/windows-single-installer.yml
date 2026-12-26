@@ -64,13 +64,18 @@ jobs:
       - name: Build frontend assets for Tauri tests
         working-directory: app
         run: npm run build
-      # Tauri 2.7.6 embeds the Common Controls v6 manifest only in the app
-      # binary. Windows test harnesses that link Tauri then fail to start with
-      # STATUS_ENTRYPOINT_NOT_FOUND (0xc0000139). Tauri-build 2.8.0+ fixes this
-      # by embedding the manifest into test binaries too.
-      - name: Update Tauri Windows test-manifest fix
+      # Keep the Tauri crates on a compatible release set. Tauri 2.12.7
+      # requires tauri-utils ~2.10.4, while tauri-build 2.8.1 requires
+      # tauri-utils ~2.11.1. Tauri 2.13.1 upgrades the runtime/build stack
+      # together and includes the Windows test-manifest fix from tauri-build.
+      - name: Update compatible Tauri Windows test-manifest fix
         working-directory: app/src-tauri
-        run: cargo update -p tauri-build --precise 2.8.1
+        shell: pwsh
+        run: |
+          cargo update -p tauri --precise 2.13.1
+          if ($LASTEXITCODE -ne 0) { throw 'Could not update Tauri to compatible 2.13.1.' }
+          cargo update -p tauri-build --precise 2.8.1
+          if ($LASTEXITCODE -ne 0) { throw 'Could not update tauri-build to compatible 2.8.1.' }
       - name: Test native fallback and add-on installation
         working-directory: app/src-tauri
         run: cargo test --locked --lib smart_fallback
