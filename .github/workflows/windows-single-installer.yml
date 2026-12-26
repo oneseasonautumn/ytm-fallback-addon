@@ -92,6 +92,94 @@ jobs:
             Write-Host "Integrated: $file"
           }
 
+      # Apply the Rust integration fixes automatically as part of every build.
+      - name: Repair Rust integration source
+        shell: pwsh
+        run: |
+          $src = Join-Path (Resolve-Path "ytm-desk-next").Path "src-tauri\src"
+
+          function Read-Normalized([string]$Path) {
+            return ([System.IO.File]::ReadAllText($Path) -replace "`r`n", "`n" -replace "`r", "`n")
+          }
+          function Write-Normalized([string]$Path, [string]$Text) {
+            [System.IO.File]::WriteAllText($Path, $Text, [System.Text.UTF8Encoding]::new($false))
+          }
+          function Replace-Required([string]$Path, [string]$Old, [string]$New, [string]$Label) {
+            $content = Read-Normalized $Path
+            if ($content.Contains($New)) {
+              Write-Host "Already fixed: $Label"
+              return
+            }
+            if (!$content.Contains($Old)) {
+              throw "Expected code for '$Label' was not found in $Path. Stopping rather than applying a guess."
+            }
+            Write-Normalized $Path ($content.Replace($Old, $New))
+            Write-Host "Fixed: $Label"
+          }
+
+          $lib = Join-Path $src "lib.rs"
+          $libText = Read-Normalized $lib
+
+          if ($libText -notmatch '(?m)^mod secret_store;\s*$') {
+            $anchor = "mod scrobble;`n"
+            if (!$libText.Contains($anchor)) {
+              throw "Cannot find 'mod scrobble;' in $lib"
+            }
+            $libText = $libText.Replace($anchor, $anchor + "mod secret_store;`n")
+            Write-Host "Registered secret_store module"
+          } else {
+            Write-Host "secret_store module already registered"
+          }
+
+          if ($libText -notmatch 'fn hide_console_window\s*\(') {
+            $anchor = "use tauri::State;`n"
+            $helper = @'
+          use tauri::State;
+
+          #[inline]
+          pub(crate) fn hide_console_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+              #[cfg(target_os = "windows")]
+              {
+                  use std::os::windows::process::CommandExt;
+                  cmd.creation_flags(0x08000000);
+              }
+              cmd
+          }
+          '@
+            if (!$libText.Contains($anchor)) {
+              throw "Cannot find 'use tauri::State;' in $lib"
+            }
+            $libText = $libText.Replace($anchor, $helper + "`n")
+            Write-Host "Restored hide_console_window helper"
+          } else {
+            Write-Host "hide_console_window helper already present"
+          }
+          Write-Normalized $lib $libText
+
+          if (!(Test-Path (Join-Path $src "secret_store.rs"))) {
+            throw "The upstream app checkout does not contain src-tauri/src/secret_store.rs."
+          }
+
+          Replace-Required `
+            (Join-Path $src "native_audio.rs") `
+            "            for line in BufReader::new(output).lines() {`n                let Ok(line) = line else { break };" `
+            "            for line in BufReader::new(output).lines() {`n                let line: std::io::Result<String> = line;`n                let Ok(line) = line else { break };" `
+            "native_audio line reader type"
+
+          Replace-Required `
+            (Join-Path $src "phone.rs") `
+            "        for line in BufReader::new(stdout).lines().map_while(Result::ok) {" `
+            "        for line in BufReader::new(stdout).lines().map_while(|line: std::io::Result<String>| line.ok()) {" `
+            "phone line reader type"
+
+          Replace-Required `
+            (Join-Path $src "scrobble.rs") `
+            '.and_then(|password| serde_json::from_str(&password).ok());' `
+            '.and_then(|password: String| serde_json::from_str::<Account>(&password).ok());' `
+            "scrobble account deserialization type"
+
+          Write-Host "Rust integration source repair completed."
+
       # The upstream compact-installer config still lists an old PyInstaller
       # directory that this repository no longer creates. Tauri treats that
       # unmatched glob as a fatal bundling error, so remove only that stale entry.
