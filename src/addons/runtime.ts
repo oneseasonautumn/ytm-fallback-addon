@@ -1,5 +1,11 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 
+import { listen } from '@tauri-apps/api/event';
+import { setAlbumArtFallback } from '../artwork';
+
+const smartId = 'ytm-smart-fallback';
+const smartCommands = new Set(['enable_smart_fallback', 'switch_current_audio_to_video', 'finish_smart_fallback']);
+
 type AddonManifest = { id:string; name:string; version:string; description:string };
 type AddonSource = { manifest:AddonManifest; source:string };
 type AddonApi = {
@@ -20,20 +26,34 @@ let removeBridge:(()=>void)|undefined;
 
 export async function startAddons():Promise<()=>void> {
   if (!isTauri()) return () => {};
+  const items = await invoke<AddonSource[]>('addons_enabled_sources');
+  const unlisten = items.some(item => item.manifest.id === smartId)
+    ? await listen('smart-fallback-request', event => {
+        window.dispatchEvent(new CustomEvent(`ytm-addon:${smartId}:fallback-request`, { detail: event.payload }));
+      })
+    : undefined;
   const bridge=(event:Event)=>{
     const detail=(event as CustomEvent).detail;
     for (const id of active.keys()) window.dispatchEvent(new CustomEvent(`ytm-addon:${id}:host-playback-state`,{detail}));
   };
   window.addEventListener('ytm-addon:host-playback-state',bridge);
-  removeBridge=()=>window.removeEventListener('ytm-addon:host-playback-state',bridge);
-  const items = await invoke<AddonSource[]>('addons_enabled_sources');
+  removeBridge=()=>{
+    window.removeEventListener('ytm-addon:host-playback-state',bridge);
+    unlisten?.();
+    setAlbumArtFallback(false);
+  };
   for (const item of items) {
     const id = item.manifest.id;
     if (active.has(id)) continue;
     const listeners = new Set<()=>void>();
     const api:AddonApi = {
       app:{name:'YTM Desk Next',version:'1.1.6'},
-      invoke(command,args={}) {
+      async invoke(command,args={}) {
+        if (id === smartId && smartCommands.has(command)) {
+          const result = await invoke(command, args);
+          if (command === 'enable_smart_fallback') setAlbumArtFallback(args.enabled === true);
+          return result;
+        }
         if (!allowedCommands.has(command)) return Promise.reject(new Error(`Command not exposed to add-ons: ${command}`));
         return invoke(command,args);
       },
@@ -62,9 +82,13 @@ export async function startAddons():Promise<()=>void> {
       const activate = module.activate ?? module.default;
       if (typeof activate !== 'function') throw new Error('Add-on must export activate(api)');
       const result = await activate(api);
-      active.set(id,{dispose:typeof result==='function'?result:undefined,url});
+      active.set(id,{url, dispose() {
+        try { if (typeof result === 'function') result(); }
+        finally { for (const off of listeners) off(); }
+      }});
       console.info(`[YTM Desk] Loaded add-on ${item.manifest.name} ${item.manifest.version}`);
     } catch (error) {
+      for (const off of listeners) off();
       URL.revokeObjectURL(url);
       console.error(`[YTM Desk] Failed to load add-on ${id}`,error);
     }

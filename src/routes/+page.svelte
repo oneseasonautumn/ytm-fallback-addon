@@ -6,10 +6,11 @@
   import { applyMobileThemeAttributes, applyPalette, currentPalette, fontFamily, readAppearance, storeAppearance, type Appearance } from '../appearance';
   import { addFont, removeFont, restoreFonts } from '../appearance-fonts';
   import { readLocale, saveLocale, translate, type Locale } from '../i18n';
-  import { artworkSources, registerLocalCover, setLocalCoverRegistry, setOfflineArtworkPreferred } from '../artwork';
+  import { artworkSources, videoAlbumArt, registerLocalCover, setLocalCoverRegistry, setOfflineArtworkPreferred } from '../artwork';
   import { extractArtworkColor } from '../color-extractor';
   import { initialTheme, storeTheme, themes } from '../themes';
   import { prefetchSong } from './prefetch-song';
+  import { addonText } from '../addons/labels';
   import { startAddons } from '../addons/runtime';
   import { artistKey, recommendationAllowed, trackArtist } from './recommendation';
   import { createListeningStats } from './listening-stats';
@@ -37,6 +38,7 @@
     queue: string[];
     queueIds?: (string | null)[];
     queueSongs?: (Song | null)[];
+    fallbackRequestId?: string;
     currentSong?: Song | null;
     nextSong?: Song | null;
     index: number | null;
@@ -96,7 +98,7 @@
   const restoreQueue = $derived(playback.restoreQueue);
   const duration = $derived(playback.duration ?? 0);
   let revision = 0;
-  type Song = { id: string; title: string; detail: string; cover: string; localCover?: string; coverAlternatives?: string[]; kind?: string; artistId?: string; album?: string };
+  type Song = { id: string; title: string; detail: string; cover: string; localCover?: string; coverAlternatives?: string[]; kind?: string; artistId?: string; album?: string; albumCover?: string };
   type OfflineSongMeta = {
     id: string;
     title: string;
@@ -524,6 +526,7 @@
     }
   }
   let locale = $state(readLocale());
+  const addonT = $derived.by(() => { const language = locale; return (text:string)=>addonText(language,text); });
   const t = $derived.by(() => { const language = locale; return (text:string)=>translate(language,text); });
   function changeLocale(value:Locale) {
     try { saveLocale(value); locale=value; }
@@ -1375,6 +1378,9 @@
 
   function updatePlayback(next: Snapshot, restarted = false) {
     window.dispatchEvent(new CustomEvent('ytm-addon:host-playback-state', { detail: next }));
+    if (next.fallbackRequestId && next.fallbackRequestId !== playback.fallbackRequestId) {
+      showToast(addonT('正在搜索匹配的 YouTube 视频…'));
+    }
     const song = next.currentSong;
     const sameTrack = next.index === playback.index && song?.id === playback.currentSong?.id;
     const looped = playback.repeatOne && playback.playing && next.playing && playback.duration != null &&
@@ -3241,7 +3247,7 @@
       searchDidYouMean = res.didYouMean ?? '';
       searchCategories = {
         song: songs,
-        video: res.videos ?? [],
+        video: (res.videos ?? []).map(video => ({ ...video, albumCover: videoAlbumArt(video, songs) })),
         album: res.albums ?? [],
         artist: res.artists ?? [],
         playlist: res.playlists ?? [],
@@ -3275,16 +3281,7 @@
       updatePlayback(state, false);
       if (expand && appearance.expandOnPlay) { panel = 'lyrics'; openNow(); }
     } catch (reason) {
-      if (request === selectionRevision) {
-        const message = String(reason);
-        // play_online_song can reject before updatePlayback receives a Snapshot
-        // (for example, when YouTube rejects a Premium/member-only source).
-        // Publish that failure to the add-on bridge so Smart Fallback can react.
-        window.dispatchEvent(new CustomEvent('ytm-addon:host-playback-state', {
-          detail: { currentSong: song, playing: false, error: message }
-        }));
-        if (message !== '已切换至其他歌曲') error = message;
-      }
+      if (request === selectionRevision && String(reason) !== '已切换至其他歌曲') error = String(reason);
     } finally {
       if (request === selectionRevision) { pending = ''; selected = null; }
     }
@@ -3301,13 +3298,15 @@
       return Promise.resolve();
     }
     downloadMessage = '';
+    const albumCover = videoAlbumArt(song, searchCategories.song);
+    if (albumCover) song = { ...song, cover: albumCover, albumCover };
     return selectOnline(song, () => invoke<Snapshot>('play_online_song', { song }), expand);
   }
 
   function queueSongs(songs: Song[], mode: 'play'|'next'|'append', index = 0, shuffle = false) {
     const clean = songs
       .filter(s => s && typeof s.id === 'string' && /^[\w-]{11}$/.test(s.id))
-      .map(s => ({ id: s.id, title: (s.title || s.id).trim(), detail: s.detail ?? '', cover: s.cover ?? '' }));
+      .map(s => ({ id: s.id, title: (s.title || s.id).trim(), detail: s.detail ?? '', cover: videoAlbumArt(s, searchCategories.song) ?? s.cover ?? '' }));
     if (!clean.length) {
       showToast('没有可加入队列的有效歌曲');
       return;
@@ -3362,9 +3361,9 @@
     if (!isTauri()) return ()=>{query.removeEventListener('change',scheme);conn?.removeEventListener?.('change', onConnChange);window.removeEventListener('online', onNetOnline);window.removeEventListener('offline', onNetOffline);};
     let stopAddonRuntime: (()=>void)|undefined;
     let addonsDisposed=false;
-    void startAddons().then(stop=>{ if(addonsDisposed) stop(); else stopAddonRuntime=stop; }).catch(reason=>console.error('[YTM Desk] Add-on startup failed',reason));
+    const addonsReady = startAddons().then(stop=>{ if(addonsDisposed) stop(); else stopAddonRuntime=stop; }).catch(reason=>console.error('[YTM Desk] Add-on startup failed',reason));
     void (async ()=>{
-      await Promise.all([updateDesktop(),restoreEqualizer().catch(reason=>{error=String(reason)})]);
+      await Promise.all([addonsReady,updateDesktop(),restoreEqualizer().catch(reason=>{error=String(reason)})]);
       if (desktop?.preferences.playOnStart) {
         const saved=await invoke<Snapshot>('playback_state');
         if (saved.restoreQueue && saved.index!==null && !saved.playing) await control({type:'resume'});
@@ -5449,7 +5448,7 @@
       { default: AboutSettings },
       { default: AddonsSettings },
     ]}
-    <SettingsDialog initialSection={settingsSection} translate={t} onclose={() => settingsOpen = false}>
+    <SettingsDialog initialSection={settingsSection} translate={addonT} onclose={() => settingsOpen = false}>
       {#snippet content(tab, goTo)}
       {#if tab === 'general'}
         <GeneralSettings {desktop} busy={busy||desktopBusy} {locale} {changeLocale} translate={t} {restoreQueue}
@@ -5531,7 +5530,7 @@
           translate={t}
         />
       {:else if tab === 'addons'}
-        <AddonsSettings translate={t}/>
+        <AddonsSettings translate={addonT}/>
       {:else if tab === 'about'}
         <AboutSettings
           {version}

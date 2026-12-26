@@ -1,5 +1,6 @@
 mod account;
 mod addons;
+mod smart_fallback;
 mod audio_relay;
 mod audio_source;
 mod stream_mode;
@@ -80,6 +81,7 @@ pub fn run() {
             use tauri::Manager;
             single_instance::spawn_wake_listener(app.handle().clone());
             addons::install_builtin_addon(app.handle()).map_err(std::io::Error::other)?;
+            app.manage(smart_fallback::Enabled::default());
             settings_tools::load_proxy(app.handle());
             let cache = catalog::OnlineCache::new(app.handle())?;
             stream_mode::init(app.handle());
@@ -180,6 +182,9 @@ pub fn run() {
                 account::account_profile,
                 catalog::search_music,
                 catalog::search_youtube_videos,
+                smart_fallback::enable_smart_fallback,
+                smart_fallback::switch_current_audio_to_video,
+                smart_fallback::finish_smart_fallback,
                 local_music::scan_local_music,
                 local_music::play_local_tracks,
                 discovery::search_suggestions,

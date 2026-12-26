@@ -56,7 +56,7 @@
     {/each}
   {/if}
   {#if message}<p class="settings-message" role="status">{message}</p>{/if}
-  <p class="settings-note">{t('安全提示：插件脚本会在应用内运行。只安装你信任来源的插件。启用、停用或安装后请重新启动应用。')}</p>
+  <p class="settings-note">{t('请只安装可信的插件，修改后重启应用。')}</p>
 </div>
 
 <style>

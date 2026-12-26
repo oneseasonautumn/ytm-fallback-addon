@@ -78,95 +78,17 @@ fn read_shelves<'a>(shelves: impl Iterator<Item = &'a Vec<Value>>) -> Vec<Song> 
     found
 }
 
-fn read_youtube_video_renderers(value: &Value, found: &mut Vec<Song>, seen: &mut HashSet<String>) {
-    match value {
-        Value::Object(map) => {
-            if let Some(renderer) = map.get("videoRenderer") {
-                let id = renderer.get("videoId").and_then(Value::as_str).unwrap_or("");
-                let title = renderer.pointer("/title/runs/0/text").and_then(Value::as_str)
-                    .or_else(|| renderer.pointer("/title/simpleText").and_then(Value::as_str)).unwrap_or("");
-                let detail = renderer.pointer("/ownerText/runs/0/text").and_then(Value::as_str)
-                    .or_else(|| renderer.pointer("/longBylineText/runs/0/text").and_then(Value::as_str)).unwrap_or("");
-                let cover = renderer.pointer("/thumbnail/thumbnails")
-                    .and_then(Value::as_array).and_then(|items| items.last())
-                    .and_then(|item| item.get("url")).and_then(Value::as_str).unwrap_or("");
-                if valid_id(id) && !title.trim().is_empty() && seen.insert(id.to_owned()) {
-                    found.push(Song { id:id.to_owned(), title:title.to_owned(), detail:detail.to_owned(), cover:cover.to_owned() });
-                }
-            }
-            for child in map.values() { read_youtube_video_renderers(child, found, seen); }
-        }
-        Value::Array(items) => for child in items { read_youtube_video_renderers(child, found, seen); },
-        _ => {}
-    }
-}
-
-fn parse_yt_initial_data(html: &str) -> Option<Value> {
-    let marker = ["var ytInitialData = ", "ytInitialData = "]
-        .iter().filter_map(|m| html.find(m).map(|i| i + m.len())).min()?;
-    let bytes = html.as_bytes();
-    let start = (marker..bytes.len()).find(|&i| bytes[i] == b'{')?;
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for i in start..bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            if escaped { escaped = false; }
-            else if b == b'\\' { escaped = true; }
-            else if b == b'"' { in_string = false; }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 { return serde_json::from_slice(&bytes[start..=i]).ok(); }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Search ordinary YouTube videos for fallback candidates. This does not bypass
-/// age, membership, private-video, or regional access controls; playback still
-/// has to succeed through the normal public playback path.
 #[tauri::command]
-pub async fn search_youtube_videos(query: String) -> Result<Vec<Song>, String> {
+pub async fn search_youtube_videos(app: AppHandle, query: String) -> Result<Vec<Value>, String> {
     let query = query.trim().to_owned();
     if query.is_empty() || query.chars().count() > 200 {
         return Err("Search query must contain 1 to 200 characters".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(18))).build().into();
-        let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
-        let html_data = agent.get(&format!("https://www.youtube.com/results?search_query={encoded}"))
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
-            .call().ok()
-            .and_then(|mut response| response.body_mut().with_config().limit(12_000_000).read_to_string().ok())
-            .and_then(|html| parse_yt_initial_data(&html));
-        let data = if let Some(data) = html_data {
-            data
-        } else {
-            let response = agent.post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
-                .send_json(json!({
-                    "context":{"client":{"clientName":"WEB","clientVersion":"2.20251224.01.00","hl":"en","gl":"US"}},
-                    "query":query
-                }))
-                .map_err(|e| format!("YouTube video search failed: {e}"))?
-                .body_mut().with_config().limit(5_000_000).read_json::<Value>()
-                .map_err(|e| format!("Could not read YouTube search results: {e}"))?;
-            response
-        };
-        let mut found = Vec::new();
-        let mut seen = HashSet::new();
-        read_youtube_video_renderers(&data, &mut found, &mut seen);
-        found.truncate(30);
-        Ok(found)
-    }).await.map_err(|e| e.to_string())?
+    if crate::desktop_settings::is_offline_mode(&app) {
+        return Err("Offline".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || crate::smart_fallback::search(&app, &query))
+        .await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -381,7 +303,7 @@ pub(crate) fn cached_disk_audio(app: &AppHandle, id: &str) -> Option<PathBuf> {
     }
     let cache = app.state::<OnlineCache>();
     let dir = &cache.directory;
-    for ext in ["m4a", "webm"] {
+    for ext in ["m4a", "webm", "mp3"] {
         let p = dir.join(format!("{id}.{ext}"));
         if p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             return Some(p);
@@ -526,7 +448,7 @@ pub(crate) fn audio_host(app: &AppHandle) -> Option<PathBuf> {
     helper.is_file().then_some(helper)
 }
 
-fn run_ytdlp_with_timeout(
+pub(crate) fn run_ytdlp_with_timeout(
     mut command: std::process::Command,
     timeout: Duration,
 ) -> Option<std::process::Output> {
@@ -540,7 +462,7 @@ fn run_ytdlp_with_timeout(
     let out_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut r) = out_pipe {
-            let _ = r.by_ref().take(64 * 1024).read_to_end(&mut buf);
+            let _ = r.by_ref().take(2_000_000).read_to_end(&mut buf);
         }
         buf
     });
@@ -779,7 +701,7 @@ fn prepare_song(
         .clone();
     let _guard = track.lock().map_err(|_| "音频缓存不可用")?;
     let path = cache.directory.join(format!("{id}.m4a"));
-    if path.is_file() {
+    if path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
         return Ok(path);
     }
     if stream.is_some_and(|url| save_resolved_audio(url, &path).is_some()) {
@@ -837,6 +759,7 @@ fn prepare_song(
             last.chars().take(240).collect::<String>()
         ));
     }
+    prune_audio_cache(&cache.directory);
     Ok(path)
 }
 
@@ -1245,7 +1168,7 @@ fn prepare_playback(
     id: &str,
     path: &std::path::Path,
     reuse_resident_mpv: bool,
-) -> Result<Option<crate::native_audio::Session>, String> {
+) -> Result<Option<crate::playback::PreparedAudio>, String> {
     let has_local = path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
         || cached_disk_audio(app, id).is_some();
     if has_local {
@@ -1271,7 +1194,7 @@ fn prepare_playback(
             if !resolved.is_hls {
                 remember_audio(app, id, &resolved.url);
             }
-            return Ok(Some(session));
+            return Ok(Some(crate::playback::PreparedAudio::Native(session)));
         }
         clear_resolved_audio(app, id);
     }
@@ -1279,8 +1202,15 @@ fn prepare_playback(
         .as_ref()
         .filter(|s| !s.is_hls && !s.is_opus)
         .map(|s| s.url.as_str());
-    download_for_playback(app, id, direct_url)?;
-    Ok(None)
+    // The original slot must be selected even when its audio preparation failed.
+    // Send that failure through the same selection ticket as a successful session.
+    match download_for_playback(app, id, direct_url) {
+        Ok(_) => Ok(None),
+        Err(reason) if crate::smart_fallback::available(app) => {
+            Ok(Some(crate::playback::PreparedAudio::Unavailable(reason)))
+        }
+        Err(reason) => Err(reason),
+    }
 }
 
 #[tauri::command]
@@ -1353,7 +1283,7 @@ pub(crate) async fn queue_collection(
         let session = if matches!(mode, crate::playback::QueueMode::Play) {
             let (path, song) = &entries[start];
             if let Some(prepared) = player.claim_prepared(path) {
-                Some(prepared)
+                Some(crate::playback::PreparedAudio::Native(prepared))
             } else {
                 prepare_playback(&app, &song.id, path, player.has_resident_mpv())?
             }
@@ -1420,7 +1350,7 @@ pub(crate) async fn play_song(
     let (path, session) = tauri::async_runtime::spawn_blocking(move || {
         let path = queue_path(&app, &id)?;
         let session = if let Some(prepared) = player.claim_prepared(&path) {
-            Some(prepared)
+            Some(crate::playback::PreparedAudio::Native(prepared))
         } else {
             prepare_playback(&app, &id, &path, player.has_resident_mpv())?
         };
