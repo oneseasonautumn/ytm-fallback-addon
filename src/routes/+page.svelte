@@ -3275,7 +3275,16 @@
       updatePlayback(state, false);
       if (expand && appearance.expandOnPlay) { panel = 'lyrics'; openNow(); }
     } catch (reason) {
-      if (request === selectionRevision && String(reason) !== '已切换至其他歌曲') error = String(reason);
+      if (request === selectionRevision) {
+        const message = String(reason);
+        // play_online_song can reject before updatePlayback receives a Snapshot
+        // (for example, when YouTube rejects a Premium/member-only source).
+        // Publish that failure to the add-on bridge so Smart Fallback can react.
+        window.dispatchEvent(new CustomEvent('ytm-addon:host-playback-state', {
+          detail: { currentSong: song, playing: false, error: message }
+        }));
+        if (message !== '已切换至其他歌曲') error = message;
+      }
     } finally {
       if (request === selectionRevision) { pending = ''; selected = null; }
     }
