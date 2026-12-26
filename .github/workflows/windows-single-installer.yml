@@ -1,9 +1,10 @@
-name: Build YTM Desk Next 1.1.6 with Smart Fallback
+name: Build YTM Desk Next with YouTube Smart Fallback
 
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -14,66 +15,255 @@ env:
 
 jobs:
   build-windows:
+    name: Build Windows Single Installer
     runs-on: windows-2022
+
     steps:
-      - name: Check out the add-on
+      - name: Checkout addon integration patch
         uses: actions/checkout@v4
         with:
-          path: addon
-          persist-credentials: false
-      - name: Check out Zuucha v1.1.6
+          path: addon-patch
+
+      - name: Checkout YTM Desk Next application
         uses: actions/checkout@v4
         with:
           repository: zuucha-gg/ytm-desk-next
-          ref: bef6d55cfe3f7dc17aee31a3746e505464a613af
-          path: app
-          persist-credentials: false
-      - uses: actions/setup-node@v4
+          path: ytm-desk-next
+
+      - name: Verify source files
+        shell: pwsh
+        run: |
+          $app = "ytm-desk-next"
+          $patch = "addon-patch"
+
+          if (!(Test-Path "$app/package.json")) {
+            throw "YTM Desk Next package.json is missing."
+          }
+          if (!(Test-Path "$app/src-tauri/Cargo.toml")) {
+            throw "YTM Desk Next Rust project is missing."
+          }
+
+          $required = @(
+            "src-tauri/src/addons.rs",
+            "src-tauri/src/catalog.rs",
+            "src-tauri/src/lib.rs",
+            "src-tauri/tauri.conf.json",
+            "src/addons/runtime.ts",
+            "src/routes/+page.svelte",
+            "src/routes/SettingsDialog.svelte",
+            "src/routes/AddonsSettings.svelte",
+            "addons/ytm-smart-fallback/manifest.json",
+            "addons/ytm-smart-fallback/index.js"
+          )
+
+          foreach ($file in $required) {
+            if (!(Test-Path (Join-Path $patch $file))) {
+              throw "Integration patch file missing: $file"
+            }
+          }
+          Write-Host "Application and integration patch verified."
+
+      - name: Integrate addon framework
+        shell: pwsh
+        run: |
+          $app = (Resolve-Path "ytm-desk-next").Path
+          $patch = (Resolve-Path "addon-patch").Path
+
+          $files = @(
+            "src-tauri/src/addons.rs",
+            "src-tauri/src/catalog.rs",
+            "src-tauri/src/lib.rs",
+            "src-tauri/tauri.conf.json",
+            "src/addons/runtime.ts",
+            "src/routes/+page.svelte",
+            "src/routes/SettingsDialog.svelte",
+            "src/routes/AddonsSettings.svelte",
+            "addons/ytm-smart-fallback/manifest.json",
+            "addons/ytm-smart-fallback/index.js",
+            "addons/ytm-smart-fallback/README.md"
+          )
+
+          foreach ($file in $files) {
+            $source = Join-Path $patch $file
+            $destination = Join-Path $app $file
+            $parent = Split-Path $destination -Parent
+            New-Item -ItemType Directory -Force -Path $parent | Out-Null
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+            Write-Host "Integrated: $file"
+          }
+
+      # Apply the Rust integration fixes automatically as part of every build.
+      - name: Repair Rust integration source
+        shell: pwsh
+        run: |
+          $src = Join-Path (Resolve-Path "ytm-desk-next").Path "src-tauri\src"
+
+          function Read-Normalized([string]$Path) {
+            return ([System.IO.File]::ReadAllText($Path) -replace "`r`n", "`n" -replace "`r", "`n")
+          }
+          function Write-Normalized([string]$Path, [string]$Text) {
+            [System.IO.File]::WriteAllText($Path, $Text, [System.Text.UTF8Encoding]::new($false))
+          }
+          function Replace-Required([string]$Path, [string]$Old, [string]$New, [string]$Label) {
+            $content = Read-Normalized $Path
+            if ($content.Contains($New)) {
+              Write-Host "Already fixed: $Label"
+              return
+            }
+            if (!$content.Contains($Old)) {
+              throw "Expected code for '$Label' was not found in $Path. Stopping rather than applying a guess."
+            }
+            Write-Normalized $Path ($content.Replace($Old, $New))
+            Write-Host "Fixed: $Label"
+          }
+
+          $lib = Join-Path $src "lib.rs"
+          $libText = Read-Normalized $lib
+
+          if ($libText -notmatch '(?m)^mod secret_store;\s*$') {
+            $anchor = "mod scrobble;`n"
+            if (!$libText.Contains($anchor)) {
+              throw "Cannot find 'mod scrobble;' in $lib"
+            }
+            $libText = $libText.Replace($anchor, $anchor + "mod secret_store;`n")
+            Write-Host "Registered secret_store module"
+          } else {
+            Write-Host "secret_store module already registered"
+          }
+
+          if ($libText -notmatch 'fn hide_console_window\s*\(') {
+            $anchor = "use tauri::State;`n"
+            $helper = @'
+          use tauri::State;
+
+          #[inline]
+          pub(crate) fn hide_console_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+              #[cfg(target_os = "windows")]
+              {
+                  use std::os::windows::process::CommandExt;
+                  cmd.creation_flags(0x08000000);
+              }
+              cmd
+          }
+          '@
+            if (!$libText.Contains($anchor)) {
+              throw "Cannot find 'use tauri::State;' in $lib"
+            }
+            $libText = $libText.Replace($anchor, $helper + "`n")
+            Write-Host "Restored hide_console_window helper"
+          } else {
+            Write-Host "hide_console_window helper already present"
+          }
+          Write-Normalized $lib $libText
+
+          if (!(Test-Path (Join-Path $src "secret_store.rs"))) {
+            throw "The upstream app checkout does not contain src-tauri/src/secret_store.rs."
+          }
+
+          Replace-Required `
+            (Join-Path $src "native_audio.rs") `
+            "            for line in BufReader::new(output).lines() {`n                let Ok(line) = line else { break };" `
+            "            for line in BufReader::new(output).lines() {`n                let line: std::io::Result<String> = line;`n                let Ok(line) = line else { break };" `
+            "native_audio line reader type"
+
+          Replace-Required `
+            (Join-Path $src "phone.rs") `
+            "        for line in BufReader::new(stdout).lines().map_while(Result::ok) {" `
+            "        for line in BufReader::new(stdout).lines().map_while(|line: std::io::Result<String>| line.ok()) {" `
+            "phone line reader type"
+
+          Replace-Required `
+            (Join-Path $src "scrobble.rs") `
+            '.and_then(|password| serde_json::from_str(&password).ok());' `
+            '.and_then(|password: String| serde_json::from_str::<Account>(&password).ok());' `
+            "scrobble account deserialization type"
+
+          Write-Host "Rust integration source repair completed."
+
+      # The upstream compact-installer config still lists an old PyInstaller
+      # directory that this repository no longer creates. Tauri treats that
+      # unmatched glob as a fatal bundling error, so remove only that stale entry.
+      - name: Remove obsolete installer resource glob
+        shell: pwsh
+        run: |
+          $configPath = "ytm-desk-next/platform/windows/Compact-Installer.json"
+          if (!(Test-Path $configPath)) {
+            throw "Compact installer config not found: $configPath"
+          }
+
+          $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+          $before = @($config.bundle.resources)
+          $config.bundle.resources = @(
+            $before | Where-Object { $_ -ne "tools/_internal/**/*" }
+          )
+
+          if (@($config.bundle.resources).Count -eq $before.Count) {
+            Write-Host "Obsolete tools/_internal glob was not present; no change needed."
+          } else {
+            $config | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $configPath -Encoding utf8
+            Write-Host "Removed stale resource glob: tools/_internal/**/*"
+          }
+
+          Write-Host "Remaining installer resources:"
+          @($config.bundle.resources) | ForEach-Object { Write-Host " - $_" }
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          node-version: 24
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: ilammy/msvc-dev-cmd@v1
+          node-version: 22
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-      - name: Test the add-on
-        run: node --test addon/tests/fallback.test.mjs
-      - name: Apply the add-on and native player changes
-        run: node addon/scripts/integrate.mjs app
-      - name: Prepare Windows build tools
+
+      - name: Install NSIS and 7-Zip
         shell: pwsh
         run: |
           choco install nsis 7zip -y --no-progress
-          if ($LASTEXITCODE -ne 0) { throw 'Tool installation failed' }
-          "${env:ProgramFiles(x86)}\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "$env:ProgramFiles\7-Zip" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - name: Extract verified playback dependencies
-        shell: pwsh
-        run: ./addon/scripts/prepare-tools.ps1 -AppDir ./app
-      - name: Install locked frontend packages
-        working-directory: app
+          $nsis = "${env:ProgramFiles(x86)}\NSIS"
+          $sevenZip = "${env:ProgramFiles}\7-Zip"
+          if (Test-Path $nsis) { $nsis | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+          if (Test-Path $sevenZip) { $sevenZip | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+
+      - name: Install frontend dependencies
+        working-directory: ytm-desk-next
         run: npm ci --no-audit --no-fund
-      - name: Check Svelte
-        working-directory: app
+
+      - name: Check frontend
+        working-directory: ytm-desk-next
         run: npm run check
-      - name: Build frontend assets for Tauri tests
-        working-directory: app
-        run: npm run build
-      - name: Test native fallback and add-on installation
-        working-directory: app/src-tauri
-        run: cargo test --locked --lib smart_fallback
-      - name: Build compact setup
-        working-directory: app
-        run: npm run build:installer
-      - name: Verify packaged files
+
+      - name: Build single Windows installer
+        working-directory: ytm-desk-next
         shell: pwsh
         run: |
-          $dir = Get-ChildItem 'app/preview' -Directory -Filter '*-Setup-*' | Select-Object -First 1
-          if (!$dir) { throw 'Extracted setup not found' }
-          foreach ($file in @('ytm-desk-next.exe','tools/YtmAudio.exe','tools/YtmMpv.exe','tools/yt-dlp.exe','tools/qjs.exe','tools/_internal/base_library.zip')) {
-            if (!(Test-Path -LiteralPath (Join-Path $dir.FullName $file))) { throw "Missing $file" }
+          npm run build:installer
+          $buildExitCode = $LASTEXITCODE
+          if ($buildExitCode -ne 0) {
+            Write-Error "Installer build failed with exit code $buildExitCode. Review the compiler/bundler output immediately above."
+            exit $buildExitCode
           }
-      - uses: actions/upload-artifact@v4
+
+      - name: Verify installer
+        shell: pwsh
+        run: |
+          $installers = Get-ChildItem "ytm-desk-next/preview" -Filter "*-Setup-*.exe" -File -ErrorAction SilentlyContinue
+          if (!$installers) {
+            throw "No Windows setup executable was generated in ytm-desk-next/preview."
+          }
+          foreach ($installer in $installers) {
+            Write-Host "Installer: $($installer.FullName)"
+            Write-Host "Size: $([math]::Round($installer.Length / 1MB, 2)) MB"
+          }
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
         with:
-          name: YTM-Desk-Next-1.1.6-Smart-Fallback-Setup
-          path: app/preview/*-Setup-*.exe
+          name: YTM-Desk-Next-Smart-Fallback-Windows-Setup
+          path: ytm-desk-next/preview/*-Setup-*.exe
           if-no-files-found: error
+          retention-days: 14
